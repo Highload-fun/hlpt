@@ -86,6 +86,18 @@ enough cores to stay ahead of the server being tested.
   either `jsonBody` (compared structurally) or `textBody` (compared exactly). Omitted
   fields are not checked.
 
+### Generating task files
+
+You can hand-write `tasks.json`, but for realistic workloads use the companion Go
+library [go-hlpt-generator](https://github.com/Highload-fun/go-hlpt-generator). It
+produces this exact JSON Lines format from a set of weighted "jobs" and computes the
+`dependsOn` edges for you, so a randomized workload stays deterministically checkable
+(read-after-write ordering, etc.).
+
+```
+go get github.com/Highload-fun/go-hlpt-generator
+```
+
 ## Result format
 
 `result.json.gz` is gzip-compressed JSON Lines.
