@@ -17,6 +17,9 @@
 #include <iostream>
 #include <thread>
 #include <execinfo.h>
+#include <cstdlib>
+#include <vector>
+#include <sys/resource.h>
 #include "Tester.h"
 #include "TasksManager.h"
 #include "Defer.h"
@@ -56,6 +59,14 @@ void printStackTrace() {
 const int TIME_BEFORE_START = 5'000'000; //microseconds
 const int MAX_TEST_DURATION = 60'000'000; //microseconds
 
+void raise_nofile() {
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &limit);
+    }
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 5) {
         std::cerr << "Usage: " << argv[0] << " <host> <port> <tasks.json> <result.json>" << std::endl;
@@ -63,14 +74,24 @@ int main(int argc, char *argv[]) {
     }
 
     try {
+        raise_nofile();
+
         TasksManager tasksManager;
         auto started = std::chrono::high_resolution_clock::now();
         std::cout << "Loading tasks..." << std::endl;
         tasksManager.LoadFromJson(argv[3]);
         std::cout << "Done in " << format_duration(std::chrono::high_resolution_clock::now() - started) << std::endl;
 
+        const auto workerCount = assignedCpuCount();
+        auto pipelineDepth = size_t(64);
+        if (const auto envPipeline = std::getenv("HLPT_PIPELINE")) {
+            pipelineDepth = std::strtoull(envPipeline, nullptr, 10);
+            if (pipelineDepth == 0)
+                pipelineDepth = 1;
+        }
+
         std::string addr = argv[1];
-        Tester tester(addr, std::atoi(argv[2]), tasksManager);
+        Tester tester(addr, std::atoi(argv[2]), tasksManager, pipelineDepth);
 
         const auto spentForInit = (std::chrono::high_resolution_clock::now() - started).count() / 1000; //microseconds
         if (spentForInit < TIME_BEFORE_START) {
@@ -86,18 +107,20 @@ int main(int argc, char *argv[]) {
             tasksManager.CancelByTimeOut();
         }).detach();
 
-        std::thread([&tester, &started] {
+        std::thread connector([&tester, &tasksManager] {
 //        std::cout << "Making connections..." << std::endl;
             for (int i = 0; i < 10'000; ++i) {
+                if (tasksManager.AllDone())
+                    break;
                 tester.Connect();
             }
 //        std::cout << "Done in " << format_duration(std::chrono::high_resolution_clock::now() - started) << std::endl;
-        }).detach();
+        });
 
         started = std::chrono::high_resolution_clock::now();
         std::cout << "Testing..." << std::endl;
-        unsigned workerCount = assignedCpuCount();
         std::cout << "Workers: " << workerCount << std::endl;
+        std::cout << "Pipeline depth: " << pipelineDepth << std::endl;
         std::vector<std::thread> threads;
         threads.reserve(workerCount);
         for (unsigned i = 0; i < workerCount; ++i) {
@@ -109,6 +132,7 @@ int main(int argc, char *argv[]) {
         for (auto &thread: threads) {
             thread.join();
         }
+        connector.join();
 
         auto finished = std::chrono::high_resolution_clock::now();
         auto testDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count();

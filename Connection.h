@@ -17,7 +17,11 @@
 #ifndef HLPT_CONNECTION_H
 #define HLPT_CONNECTION_H
 
-#include "TasksManager.h"
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
 
 class TasksManager;
 
@@ -25,39 +29,37 @@ class Task;
 
 class Connection {
 public:
-    enum Status {
-        NEW, READ_HEADER, READ_BODY
-    };
-
     enum ProcessResult {
         ACTIVE, CLOSED, IDLE
     };
 
-    explicit Connection(int sockFd, TasksManager &tasksManager);
+    explicit Connection(int sockFd, TasksManager &tasksManager, size_t pipelineDepth);
 
     ProcessResult Process(uint32_t flags);
 
 private:
-    ProcessResult processNew();
+    ProcessResult fillPipeline();
 
-    ProcessResult processReadHeader();
+    ProcessResult flushWriteQueue();
 
-    ProcessResult processReadBody();
+    ProcessResult readAvailable();
 
-    ProcessResult processError(const std::string &error);
+    ProcessResult processResponses();
 
-    ssize_t readToResponse(size_t size);
+    ProcessResult closeClean();
+
+    ProcessResult closeWithError(const std::string &error);
 
     std::mutex mtx;
     int fd;
     TasksManager &tasksManager;
-    Status status = NEW;
-    Task *curTask{};
+    const size_t pipelineDepth;
+    std::deque<Task *> inFlight;
+    std::string input;
+    std::deque<Task *> writeQueue;
+    size_t writeOffset = 0;
     bool eof = false;
-    size_t pos = 0;
-    size_t contentLength = 0;
-    bool connectionClose = 0;
-    size_t headerSize = 0;
+    bool noMoreRequests = false;
 };
 
 

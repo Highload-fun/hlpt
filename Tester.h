@@ -25,7 +25,9 @@
 
 class Tester {
 public:
-    explicit Tester(std::string &host, uint16_t port, TasksManager &tasksManager);
+    explicit Tester(const std::string &host, uint16_t port, TasksManager &tasksManager, size_t pipelineDepth);
+
+    ~Tester();
 
     int Connect();
 
@@ -37,6 +39,7 @@ private:
     sockaddr_in serverAddr{};
     int epollFd = -1;
     TasksManager &tasksManager;
+    const size_t pipelineDepth;
     std::stack<Connection *> idleConnections;
     std::mutex idleConnectionsMtx;
 public:
