@@ -36,6 +36,7 @@ Task *TasksManager::NextTask() {
 
     auto task = tasksStack.top();
     tasksStack.pop();
+    readyTasks.fetch_sub(1, std::memory_order_relaxed);
 
     return task;
 }
@@ -130,10 +131,13 @@ void TasksManager::LoadFromJson(const std::string &filename) {
         thread.join();
 
     restTasks = tasks.size();
+    readyTasks = 0;
 
     for (auto i = tasks.size(); i > 0; --i) {
-        if (!tasks[i - 1]->HasDependency())
+        if (!tasks[i - 1]->HasDependency()) {
             tasksStack.emplace(tasks[i - 1]);
+            readyTasks.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -147,6 +151,7 @@ void TasksManager::FinishTask(Task *task) {
             if (dTask->FinishDependency()) {
                 tasksStackMtx.lock();
                 tasksStack.emplace(dTask);
+                readyTasks.fetch_add(1, std::memory_order_relaxed);
                 tasksStackMtx.unlock();
             }
         }

@@ -29,7 +29,8 @@
 
 const int MAX_EVENTS = 64;
 
-Tester::Tester(std::string &host, uint16_t port, TasksManager &tasksManager) : tasksManager(tasksManager) {
+Tester::Tester(const std::string &host, uint16_t port, TasksManager &tasksManager, size_t pipelineDepth)
+        : tasksManager(tasksManager), pipelineDepth(pipelineDepth) {
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_port = htons(port);
 //    inet_pton(AF_INET, host.c_str(), &serverAddr.sin_addr);
@@ -56,6 +57,11 @@ Tester::Tester(std::string &host, uint16_t port, TasksManager &tasksManager) : t
     if (epollFd == -1) {
         throw std::runtime_error(std::string("Cannot create epoll: ") + strerror(errno));
     }
+}
+
+Tester::~Tester() {
+    if (epollFd != -1)
+        close(epollFd);
 }
 
 int Tester::Connect() {
@@ -85,18 +91,18 @@ int Tester::Connect() {
 
     epoll_event event{};
     event.events = EPOLLIN | EPOLLOUT | EPOLLET;
-    event.data.ptr = new Connection(sockFd, tasksManager);
+    auto connection = new Connection(sockFd, tasksManager, pipelineDepth);
+    event.data.ptr = connection;
 
     // Register the socket with epoll
     if (epoll_ctl(epollFd, EPOLL_CTL_ADD, sockFd, &event) == -1) {
+        delete connection;
         close(sockFd);
         return -1;
     }
 
     return 0;
 }
-
-std::mutex epollMtx;
 
 void Tester::Run() {
     if (epollFd == -1)
@@ -114,10 +120,8 @@ void Tester::Run() {
         for (int i = 0; i < numEvents; ++i) {
 //            std::cerr << "Events: " << events[i].events << "\n";
 
-            if (events[i].events & (EPOLLIN | EPOLLOUT)) {
-//                epollMtx.lock();
+            if (events[i].events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP)) {
                 processConnection((Connection *) events[i].data.ptr, events[i].events);
-//                epollMtx.unlock();
             }
         }
 
@@ -136,7 +140,6 @@ void Tester::Run() {
         }
     }
 
-    close(epollFd);
 }
 
 void Tester::processConnection(Connection *connection, uint32_t flags) {

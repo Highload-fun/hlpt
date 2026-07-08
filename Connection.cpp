@@ -15,200 +15,318 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "unistd.h"
-#include <iostream>
+#include <algorithm>
+#include <cerrno>
+#include <cctype>
 #include <cstring>
 #include <sys/uio.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
 #include "Connection.h"
+#include "TasksManager.h"
+#include "Task.h"
 
-Connection::Connection(int sockFd, TasksManager &tasksManager) : fd(sockFd), tasksManager(tasksManager) {}
+namespace {
+const size_t READ_CHUNK = 64 * 1024;
+const size_t MAX_WRITE_IOV = 128;
 
-Connection::ProcessResult Connection::Process(uint32_t flags) {
-    std::lock_guard lock(mtx);
-    switch (status) {
-        case NEW:
-            if (flags & EPOLLOUT)
-                return processNew();
-        case READ_HEADER:
-            return processReadHeader();
-        case READ_BODY:
-            return processReadBody();
-        default:
-            return ACTIVE;
+bool findHeaderBoundary(const std::string &input, size_t start, size_t &headerEnd, size_t &bodyStart) {
+    auto crlf = input.find("\r\n\r\n", start);
+    if (crlf != std::string::npos) {
+        headerEnd = crlf;
+        bodyStart = crlf + 4;
+        return true;
     }
+
+    auto lf = input.find("\n\n", start);
+    if (lf != std::string::npos) {
+        headerEnd = lf;
+        bodyStart = lf + 2;
+        return true;
+    }
+
+    return false;
 }
 
-Connection::ProcessResult Connection::processNew() {
-    if (curTask != nullptr && curTask->Finished().time_since_epoch().count() == 0)
-        throw std::runtime_error(
-                "replace not finished task " + std::to_string(curTask->Id()) + " response:\n" + curTask->Response());
-
-    if (curTask != nullptr && curTask->connection->connectionClose) {
-        close(curTask->connection->fd);
-        return ProcessResult::CLOSED;
-    }
-
-    curTask = tasksManager.NextTask();
-    if (curTask == nullptr) {
-        return IDLE;
-    }
-    curTask->connection = this;
-    pos = 0;
+void parseResponseHeaders(const std::string &input, size_t start, size_t headerEnd, size_t &contentLength,
+                          bool &connectionClose) {
     contentLength = 0;
-    headerSize = 0;
-    if (!curTask->Response().empty())
-        throw std::runtime_error("Not empty response");
+    connectionClose = false;
 
-    curTask->Start();
+    auto pos = input.find('\n', start);
+    if (pos == std::string::npos || pos >= headerEnd)
+        return;
+    ++pos;
 
-    const iovec iov[2]{
-            {(void *) curTask->Request().data(), curTask->Request().size()},
-            {(void *) curTask->Body().data(),    curTask->Body().size()}
-    };
-
-//    std::cerr << addPrefix("> ", curTask->Request() + curTask->Body()) << "\n\n";
-
-    auto const written = writev(fd, iov, 2);
-//    std::cerr << "Task=" << curTask->Id() << " started in fd=" << fd << " written " << written << "\n";
-    if (written == -1 || written != curTask->Request().size() + curTask->Body().size()) {
-        return processError(std::string("Cannot write to socket: ") + strerror(errno));
-    }
-
-    status = READ_HEADER;
-
-//    epoll_event event{};
-//    event.events = EPOLLIN | EPOLLET | EPOLLONESHOT;
-//    event.data.ptr = this;
-//    epoll_ctl(epollFd, EPOLL_CTL_MOD, fd, &event);
-
-    return ACTIVE;
-}
-
-Connection::ProcessResult Connection::processReadHeader() {
-    ssize_t bytesRead = readToResponse(1024);
-    if (bytesRead < 0)
-        return processError(std::string("Cannot read from server: ") + strerror(errno));
-    else if (bytesRead == 0 && !eof) {
-        std::cerr << "Read 0 and !eof, task " << curTask->Id() << "\n";
-        return ACTIVE;
-    }
-
-    while (true) {
-        auto eol = curTask->Response().find('\n', pos);
-        if (eol == std::string::npos) {
-            if (eof)
-                return processError("Truncated HTTP header");
-            break;
-        }
+    while (pos < headerEnd) {
+        auto eol = input.find('\n', pos);
+        if (eol == std::string::npos || eol > headerEnd)
+            eol = headerEnd;
 
         auto length = eol - pos;
-        if (length > 0 && curTask->Response().at(pos + length - 1) == '\r')
+        if (length > 0 && input[pos + length - 1] == '\r')
             --length;
+        if (length == 0)
+            break;
 
-        if (pos == 0) {
-            if (!curTask->Response().starts_with("HTTP/1.1 "))
-                return processError(std::string("Unsupported HTTP version: ") + curTask->Response().substr(0, 8));
-        } else {
-            if (length == 0) {
-                headerSize = pos + (curTask->Response().at(pos) == '\r' ? 2 : 1);
-                break;
-            } else if (length > 15 && curTask->Response().at(pos + 14) == ':' &&
-                       caseInsensitiveCompare(curTask->Response().data() + pos, 14, "content-length")) {
-                auto lenPos = pos + 15;
-                while (std::isspace(curTask->Response().at(lenPos)))
-                    ++lenPos;
-                contentLength = std::atol(curTask->Response().c_str() + lenPos);
-            } else if (length > 11 && curTask->Response().at(pos + 10) == ':' &&
-                       caseInsensitiveCompare(curTask->Response().data() + pos, 10, "connection")) {
-                auto startPos = pos + 10;
-                while (curTask->Response().at(startPos) == ':' || std::isspace(curTask->Response().at(startPos)))
-                    ++startPos;
+        auto colon = input.find(':', pos);
+        if (colon != std::string::npos && colon < pos + length) {
+            auto valueStart = colon + 1;
+            auto valueEnd = pos + length;
+            while (valueStart < valueEnd && std::isspace(static_cast<unsigned char>(input[valueStart])))
+                ++valueStart;
+            while (valueEnd > valueStart && std::isspace(static_cast<unsigned char>(input[valueEnd - 1])))
+                --valueEnd;
 
-                if (startPos + 5 < eol &&
-                    caseInsensitiveCompare(curTask->Response().data() + startPos, 5, "close"))
+            if (caseInsensitiveCompare(input.data() + pos, colon - pos, "content-length")) {
+                size_t parsed = 0;
+                for (auto p = valueStart; p < valueEnd && input[p] >= '0' && input[p] <= '9'; ++p)
+                    parsed = parsed * 10 + (input[p] - '0');
+                contentLength = parsed;
+            } else if (caseInsensitiveCompare(input.data() + pos, colon - pos, "connection")) {
+                if (caseInsensitiveCompare(input.data() + valueStart, valueEnd - valueStart, "close"))
                     connectionClose = true;
             }
         }
 
         pos = eol + 1;
     }
-
-    if (headerSize > 0 && headerSize + contentLength <= curTask->Response().size()) {
-        tasksManager.FinishTask(curTask);
-        status = NEW;
-        return processNew();
-    }
-
-    if (eof)
-        return processError("Truncated HTTP response");
-
-    if (headerSize > 0)
-        status = READ_BODY;
-
-    return ACTIVE;
+}
 }
 
-Connection::ProcessResult Connection::processReadBody() {
-    ssize_t bytesRead = readToResponse(headerSize + contentLength - curTask->Response().size());
-    if (bytesRead < 0) {
-        return processError(std::string("Cannot read from server: ") + strerror(errno));
+Connection::Connection(int sockFd, TasksManager &tasksManager, size_t pipelineDepth)
+        : fd(sockFd), tasksManager(tasksManager), pipelineDepth(std::max<size_t>(1, pipelineDepth)) {}
+
+Connection::ProcessResult Connection::Process(uint32_t flags) {
+    std::lock_guard lock(mtx);
+
+    if (flags & EPOLLIN) {
+        auto res = readAvailable();
+        if (res == CLOSED)
+            return CLOSED;
+
+        res = processResponses();
+        if (res == CLOSED)
+            return CLOSED;
     }
 
-    if (headerSize + contentLength == curTask->Response().size()) {
-        tasksManager.FinishTask(curTask);
-        status = NEW;
-        return processNew();
+    if ((flags & (EPOLLHUP | EPOLLERR)) && !eof) {
+        if (inFlight.empty() && input.empty())
+            return closeClean();
+        return closeWithError("Connection closed by server");
     }
 
     if (eof) {
-        return processError("Truncated HTTP response");
+        auto res = processResponses();
+        if (res == CLOSED)
+            return CLOSED;
+
+        if (inFlight.empty())
+            return closeClean();
+
+        return closeWithError("Truncated HTTP response");
+    }
+
+    if (!input.empty() && inFlight.empty())
+        return closeWithError("Unexpected HTTP response");
+
+    if (flags & EPOLLOUT || inFlight.size() < pipelineDepth) {
+        auto res = fillPipeline();
+        if (res == CLOSED || res == IDLE)
+            return res;
+    }
+
+    if (noMoreRequests && inFlight.empty())
+        return closeClean();
+
+    if (inFlight.empty() && writeQueue.empty())
+        return IDLE;
+
+    return ACTIVE;
+}
+
+Connection::ProcessResult Connection::fillPipeline() {
+    if (!writeQueue.empty()) {
+        auto res = flushWriteQueue();
+        if (res == CLOSED || !writeQueue.empty())
+            return res;
+    }
+
+    while (!noMoreRequests && inFlight.size() < pipelineDepth) {
+        auto task = tasksManager.NextTask();
+        if (task == nullptr)
+            break;
+
+        if (!task->Response().empty())
+            throw std::runtime_error("Not empty response");
+
+        task->connection = this;
+        task->Start();
+        inFlight.emplace_back(task);
+        writeQueue.emplace_back(task);
+    }
+
+    if (!writeQueue.empty())
+        return flushWriteQueue();
+
+    return inFlight.empty() ? IDLE : ACTIVE;
+}
+
+Connection::ProcessResult Connection::flushWriteQueue() {
+    while (!writeQueue.empty()) {
+        iovec iov[MAX_WRITE_IOV]{};
+        size_t iovCnt = 0;
+        auto offset = writeOffset;
+
+        for (auto *task: writeQueue) {
+            const auto &request = task->Request();
+            const auto &body = task->Body();
+            const auto total = request.size() + body.size();
+            if (offset >= total) {
+                offset -= total;
+                continue;
+            }
+
+            if (offset < request.size()) {
+                iov[iovCnt++] = {
+                        const_cast<char *>(request.data() + offset),
+                        request.size() - offset
+                };
+                if (!body.empty()) {
+                    if (iovCnt == MAX_WRITE_IOV)
+                        break;
+                    iov[iovCnt++] = {const_cast<char *>(body.data()), body.size()};
+                }
+            } else {
+                const auto bodyOffset = offset - request.size();
+                iov[iovCnt++] = {const_cast<char *>(body.data() + bodyOffset), body.size() - bodyOffset};
+            }
+
+            if (iovCnt == MAX_WRITE_IOV)
+                break;
+            offset = 0;
+        }
+
+        if (iovCnt == 0) {
+            writeQueue.clear();
+            writeOffset = 0;
+            return ACTIVE;
+        }
+
+        msghdr msg{};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovCnt;
+
+        auto const written = sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return ACTIVE;
+            return closeWithError(std::string("Cannot write to socket: ") + strerror(errno));
+        }
+
+        if (written == 0)
+            return ACTIVE;
+
+        auto remaining = static_cast<size_t>(written);
+        while (remaining > 0 && !writeQueue.empty()) {
+            auto *task = writeQueue.front();
+            const auto total = task->Request().size() + task->Body().size();
+            const auto available = total - writeOffset;
+
+            if (remaining < available) {
+                writeOffset += remaining;
+                remaining = 0;
+            } else {
+                remaining -= available;
+                writeQueue.pop_front();
+                writeOffset = 0;
+            }
+        }
     }
 
     return ACTIVE;
 }
 
-Connection::ProcessResult Connection::processError(const std::string &error) {
-    tasksManager.FinishTask(curTask);
-//    std::cerr << "Error in fd=" << fd << ", task=" << curTask->Id() << ": " << error << "\n";
-    curTask->SetError(error);
-    close(fd);
-    return CLOSED;
-}
-
-ssize_t Connection::readToResponse(size_t size) {
-    if (size == 0)
-        return 0;
-
-    ssize_t totalRead = 0;
+Connection::ProcessResult Connection::readAvailable() {
+    char buffer[READ_CHUNK];
 
     while (true) {
-        auto prevSize = curTask->Response().size();
-        curTask->Response().resize(prevSize + size);
-
-        auto bytesRead = recv(fd, curTask->Response().data() + prevSize, size, MSG_DONTWAIT);
+        auto bytesRead = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
         if (bytesRead == -1) {
-            curTask->Response().resize(prevSize);
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return totalRead;
+                return ACTIVE;
             } else {
-                return -1;
+                return closeWithError(std::string("Cannot read from server: ") + strerror(errno));
             }
         } else if (bytesRead == 0) {
             eof = true;
-            return totalRead;
+            return ACTIVE;
         } else {
-            totalRead += bytesRead;
-            curTask->Response().resize(prevSize + bytesRead);
-            // A short read means the socket buffer is now drained, so there is
-            // no more data to pull right now. Returning here avoids the extra
-            // recv() that would only come back EAGAIN (~1 wasted syscall per
-            // response). This is edge-triggered-safe: we consumed everything
-            // currently available, so the next EPOLLIN edge fires when more
-            // data arrives. Only keep looping on a full-size read, where the
-            // buffer may still hold more.
-            if (static_cast<size_t>(bytesRead) < size)
-                return totalRead;
+            input.append(buffer, bytesRead);
+            if (static_cast<size_t>(bytesRead) < sizeof(buffer))
+                return ACTIVE;
         }
     }
+}
+
+Connection::ProcessResult Connection::processResponses() {
+    size_t consumed = 0;
+
+    while (!inFlight.empty()) {
+        size_t headerEnd = 0;
+        size_t bodyStart = 0;
+        if (!findHeaderBoundary(input, consumed, headerEnd, bodyStart))
+            break;
+
+        if (input.compare(consumed, 9, "HTTP/1.1 ") != 0)
+            return closeWithError(std::string("Unsupported HTTP version: ") + input.substr(consumed, 8));
+
+        size_t contentLength = 0;
+        bool connectionClose = false;
+        parseResponseHeaders(input, consumed, headerEnd, contentLength, connectionClose);
+
+        const auto responseEnd = bodyStart + contentLength;
+        if (input.size() < responseEnd)
+            break;
+
+        auto task = inFlight.front();
+        task->Response().assign(input.data() + consumed, responseEnd - consumed);
+        tasksManager.FinishTask(task);
+        inFlight.pop_front();
+        consumed = responseEnd;
+
+        if (connectionClose)
+            noMoreRequests = true;
+    }
+
+    if (consumed > 0) {
+        if (consumed == input.size())
+            input.clear();
+        else
+            input.erase(0, consumed);
+    }
+
+    return ACTIVE;
+}
+
+Connection::ProcessResult Connection::closeClean() {
+    if (fd != -1) {
+        close(fd);
+        fd = -1;
+    }
+    return CLOSED;
+}
+
+Connection::ProcessResult Connection::closeWithError(const std::string &error) {
+    while (!inFlight.empty()) {
+        auto task = inFlight.front();
+        task->SetError(error);
+        tasksManager.FinishTask(task);
+        inFlight.pop_front();
+    }
+
+    writeQueue.clear();
+    writeOffset = 0;
+    input.clear();
+    return closeClean();
 }
