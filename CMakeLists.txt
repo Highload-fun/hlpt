@@ -19,6 +19,10 @@ add_executable(hlpt main.cpp
         cpuutil.h
 )
 
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test/testserver.cpp)
+    add_executable(hlpt_testserver test/testserver.cpp)
+endif ()
+
 target_link_options(hlpt PRIVATE "-rdynamic")
 target_link_libraries(hlpt PRIVATE /usr/lib/x86_64-linux-gnu/libz.a)
 target_include_directories(hlpt PRIVATE ${ZSTR_INCLUDE_DIRS})

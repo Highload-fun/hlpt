@@ -128,3 +128,7 @@ CMakeUserPresets.json
 
 # JetBrains IDE project files
 .idea/
+
+# Build outputs of an in-tree cmake build
+/hlpt
+/hlpt_testserver

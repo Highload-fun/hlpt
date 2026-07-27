@@ -32,15 +32,31 @@ hlpt 127.0.0.1 8080 tasks.json result.json.gz
 
 1. **Load**: `tasks.json` is parsed in parallel into an in-memory task list. Each task
    carries its request and the expected response (`checks`).
-2. **Warm up**: after loading, the run waits until 5s have elapsed since start so the
-   first measurement is not skewed by load time, then opens 10,000 keep-alive
-   connections.
+2. **Warm up** (not measured): after loading, the run waits until 5s have elapsed since
+   start so the first measurement is not skewed by load time, then opens all 10,000
+   keep-alive connections and waits for them. Handshakes go out in parallel and whatever
+   fails is retried for up to 5s - a server that is still coming up, or that drains its
+   accept queue slowly, is not penalised. The clock starts once the pool is full or the
+   window runs out, with no handshake still in flight.
 3. **Test** (the timed phase): worker threads drive the connections with an
    edge-triggered `epoll` loop. Each connection sends one request at a time, reads the
    response, and immediately starts its next task. The phase ends when all tasks finish
    or a 60s cap is hit.
 4. **Check**: every response is validated against its expected `checks`. The summary and
    per-task results are written to `result.json.gz`.
+
+### The connection pool
+
+The 10,000 connections are a fixed set of *slots*, and holding them for the whole run is
+part of what is being measured - the workload is dependency-bound, so most of the pool is
+idle most of the time, and cheap idle connections are exactly the property under test.
+
+Once the timed phase starts, every slot that is not carrying a connection is one
+`connection_error`: a slot the server never accepted during warm-up, a connection it
+closed on its own, one lost mid-response, or one that could not be re-established. Each
+is charged once per lost connection, not once per retry, and the slot keeps being
+refilled. An explicit `Connection: close` on a response is honoured and costs nothing -
+the server pays for it with a fresh handshake instead.
 
 ### Task dependencies
 
@@ -105,10 +121,17 @@ go get github.com/Highload-fun/go-hlpt-generator
 First line - run summary:
 
 ```json
-{"_summary_": true, "connections": 10000, "connections_duration": 411488882, "test_duration": 20170000000}
+{"_summary_": true, "connections": 10000, "connection_errors": 0, "connections_duration": 411488882, "test_duration": 20170000000}
 ```
 
-`connections_duration` and `test_duration` are in nanoseconds.
+- `connections` is how many connections were successfully established, counting the
+  refills that follow a `Connection: close` - so a healthy run reports at least 10,000.
+- `connection_errors` is how many connections the server would not accept or did not
+  hold. See [The connection pool](#the-connection-pool).
+- `connections_duration` is how long warm-up took to fill the pool. It is reported for
+  diagnostics and is *not* part of `test_duration`, which covers the timed phase only.
+
+Both durations are in nanoseconds.
 
 One line per task:
 
@@ -158,11 +181,30 @@ make -j
 |------|----------------|
 | `main.cpp` | Entry point: load, warm up, spawn timeout/connect/worker threads, run, validate, write results. |
 | `TasksManager.*` | Parses `tasks.json`, owns the dependency-ordered ready stack (`NextTask`/`FinishTask`), tracks completion. |
-| `Tester.*` | Owns the `epoll` instance, opens connections, runs the event loop, hands ready tasks to idle connections. |
-| `Connection.*` | Per-connection state machine: send request, read response, parse HTTP, finish the task. |
+| `Tester.*` | Owns the `epoll` instance and the connection pool (warm-up, refills, connection errors), runs the event loop, hands ready tasks to idle connections. |
+| `Connection.*` | Per-connection state machine: complete the handshake, send request, read response, parse HTTP, finish the task. |
 | `Task.h` | A single request: method/path/headers/body, expected `checks`, response buffer, timing, and `Check()`. |
 | `cpuutil.h` | `assignedCpuCount()` - the cpuset-aware core count used to size the thread pools. |
 | `strutils.h`, `HttpResponse.h`, `Defer.h` | HTTP/string helpers and a scope-guard utility. |
+| `test/` | Regression tests: a toy server that can dodge or break the generator on demand, plus the cases that pin the behaviour down. |
+
+## Tests
+
+```
+cmake -DCMAKE_BUILD_TYPE=Release . && make -j
+test/run.sh
+```
+
+Each case starts `test/testserver.cpp` with a flag reproducing one way a server can dodge
+or break the load generator - a tiny accept backlog, a late `listen()`, accepting only a
+handful of connections, shedding the pool mid-run, `Connection: close` - and asserts what
+the summary must say. The suite runs a 2,000-connection pool by default so a full pass
+does not leave the ephemeral port range in `TIME_WAIT`; `HLPT_TEST_POOL=10000 test/run.sh`
+runs it at production size.
+
+The sizes and timings are read from the environment so the tests can drive a whole run in
+a second. Production sets none of them and gets the defaults: `HLPT_CONNECTIONS` (10000),
+`HLPT_TIME_BEFORE_START_US` (5s), `HLPT_WARMUP_US` (5s), `HLPT_MAX_TEST_US` (60s).
 
 ## License
 

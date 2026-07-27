@@ -53,14 +53,26 @@ void printStackTrace() {
     free(symbols);
 }
 
-const int TIME_BEFORE_START = 5'000'000; //microseconds
-const int MAX_TEST_DURATION = 60'000'000; //microseconds
+// Defaults; the environment overrides exist so the regression tests can drive a
+// whole run in a second. Production sets none of them.
+int64_t envInt(const char *name, int64_t def) {
+    const char *value = getenv(name);
+    if (value == nullptr || *value == '\0')
+        return def;
+
+    return std::atoll(value);
+}
 
 int main(int argc, char *argv[]) {
     if (argc < 5) {
         std::cerr << "Usage: " << argv[0] << " <host> <port> <tasks.json> <result.json>" << std::endl;
         return EXIT_FAILURE;
     }
+
+    const int64_t TIME_BEFORE_START = envInt("HLPT_TIME_BEFORE_START_US", 5'000'000); //microseconds
+    const int64_t WARMUP_TIMEOUT = envInt("HLPT_WARMUP_US", 5'000'000); //microseconds
+    const int64_t MAX_TEST_DURATION = envInt("HLPT_MAX_TEST_US", 60'000'000); //microseconds
+    const uint32_t CONNECTIONS = static_cast<uint32_t>(envInt("HLPT_CONNECTIONS", 10'000));
 
     try {
         TasksManager tasksManager;
@@ -70,7 +82,7 @@ int main(int argc, char *argv[]) {
         std::cout << "Done in " << format_duration(std::chrono::high_resolution_clock::now() - started) << std::endl;
 
         std::string addr = argv[1];
-        Tester tester(addr, std::atoi(argv[2]), tasksManager);
+        Tester tester(addr, std::atoi(argv[2]), tasksManager, CONNECTIONS);
 
         const auto spentForInit = (std::chrono::high_resolution_clock::now() - started).count() / 1000; //microseconds
         if (spentForInit < TIME_BEFORE_START) {
@@ -79,19 +91,22 @@ int main(int argc, char *argv[]) {
             usleep(TIME_BEFORE_START - spentForInit);
         }
 
+        // Warm up: fill the connection pool before the clock starts. Nothing here
+        // is measured or charged - the server may still be coming up, and a small
+        // accept backlog only bounds how many handshakes are in flight at once.
+        std::cout << "Connecting..." << std::endl;
         started = std::chrono::high_resolution_clock::now();
+        tester.Warmup(std::chrono::microseconds(WARMUP_TIMEOUT));
+        std::cout << "Connected " << tester.LiveConnections() << " of " << tester.PoolSize() << " in "
+                  << format_duration(std::chrono::high_resolution_clock::now() - started) << std::endl;
+        tester.StartTimedPhase();
+        if (tester.ConnectionErrors() > 0)
+            std::cerr << "Server accepted only " << tester.LiveConnections() << " of " << tester.PoolSize()
+                      << " connections within " << double(WARMUP_TIMEOUT) / 1'000'000 << "s" << std::endl;
 
-        std::thread([&tasksManager]() {
+        std::thread([&tasksManager, MAX_TEST_DURATION]() {
             usleep(MAX_TEST_DURATION);
             tasksManager.CancelByTimeOut();
-        }).detach();
-
-        std::thread([&tester, &started] {
-//        std::cout << "Making connections..." << std::endl;
-            for (int i = 0; i < 10'000; ++i) {
-                tester.Connect();
-            }
-//        std::cout << "Done in " << format_duration(std::chrono::high_resolution_clock::now() - started) << std::endl;
         }).detach();
 
         started = std::chrono::high_resolution_clock::now();
@@ -113,6 +128,8 @@ int main(int argc, char *argv[]) {
         auto finished = std::chrono::high_resolution_clock::now();
         auto testDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count();
 
+        tester.Shutdown();
+
         std::cout << "Done in " << format_duration(std::chrono::high_resolution_clock::now() - started) << std::endl;
 
         std::cout << "Checking..." << std::endl;
@@ -125,8 +142,9 @@ int main(int argc, char *argv[]) {
 
         json summary;
         summary["_summary_"] = true;
-        summary["connections"] = tester.totalConnections.load();
-        summary["connections_duration"] = tester.connectionsDuration.load();
+        summary["connections"] = tester.Connections();
+        summary["connection_errors"] = tester.ConnectionErrors();
+        summary["connections_duration"] = tester.ConnectionsDuration();
         summary["test_duration"] = testDuration;
         resFile << summary << "\n";
 
@@ -159,8 +177,8 @@ int main(int argc, char *argv[]) {
 
         std::cout << "Tasks:\t" << tasksManager.Tasks().size() << " (invalid: " << invalid << ")" << std::endl;
         std::cout << "Test duration: " << testDuration << std::endl;
-        std::cout << "Connections: " << tester.totalConnections << " (duration: " << tester.connectionsDuration << ")"
-                  << std::endl;
+        std::cout << "Connections: " << tester.Connections() << " (duration: " << tester.ConnectionsDuration()
+                  << ", errors: " << tester.ConnectionErrors() << ")" << std::endl;
 
 //        std::cout << "TPR:\t" << total / tasksManager.Tasks().size() << "\n";
 //        std::cout << "Test duration: " << testDuration

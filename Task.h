@@ -200,8 +200,6 @@ public:
         return std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count();
     }
 
-    Connection *connection{};
-
 private:
     const uint32_t id;
     std::atomic_uint32_t dependsOnCnt;

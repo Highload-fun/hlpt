@@ -25,19 +25,40 @@ class Task;
 
 class Connection {
 public:
-    enum Status {
-        NEW, READ_HEADER, READ_BODY
-    };
-
     enum ProcessResult {
-        ACTIVE, CLOSED, IDLE
+        ACTIVE, CLOSED, IDLE, ESTABLISHED
     };
 
-    explicit Connection(int sockFd, TasksManager &tasksManager);
+    explicit Connection(int sockFd, uint32_t slot, TasksManager &tasksManager);
+
+    ~Connection();
 
     ProcessResult Process(uint32_t flags);
 
+    [[nodiscard]] inline int Fd() const { return fd; }
+
+    [[nodiscard]] inline uint32_t Slot() const { return slot; }
+
+    // Whether the TCP handshake ever completed. Separates "the server would not
+    // accept this connection" from "the server dropped an established one".
+    [[nodiscard]] inline bool WasEstablished() const { return wasEstablished; }
+
+    // Whether the server asked for the close with `Connection: close`. A
+    // solicited close is legitimate and is not charged.
+    [[nodiscard]] inline bool SolicitedClose() const { return connectionClose; }
+
+    // True exactly once. A dead connection can be handed back from more than one
+    // place - a worker that raced on its epoll events, or the idle stack it was
+    // still sitting in - and it must only be accounted for once.
+    inline bool Retire() { return !retired.exchange(true); }
+
 private:
+    enum Status {
+        CONNECTING, NEW, READ_HEADER, READ_BODY, DEAD
+    };
+
+    ProcessResult processConnecting();
+
     ProcessResult processNew();
 
     ProcessResult processReadHeader();
@@ -46,17 +67,22 @@ private:
 
     ProcessResult processError(const std::string &error);
 
+    ProcessResult doClose();
+
     ssize_t readToResponse(size_t size);
 
     std::mutex mtx;
+    std::atomic_bool retired{false};
     int fd;
+    const uint32_t slot;
     TasksManager &tasksManager;
-    Status status = NEW;
+    Status status = CONNECTING;
     Task *curTask{};
+    bool wasEstablished = false;
     bool eof = false;
     size_t pos = 0;
     size_t contentLength = 0;
-    bool connectionClose = 0;
+    bool connectionClose = false;
     size_t headerSize = 0;
 };
 

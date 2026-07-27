@@ -22,14 +22,40 @@
 #include <sys/epoll.h>
 #include "Connection.h"
 
-Connection::Connection(int sockFd, TasksManager &tasksManager) : fd(sockFd), tasksManager(tasksManager) {}
+Connection::Connection(int sockFd, uint32_t slot, TasksManager &tasksManager)
+        : fd(sockFd), slot(slot), tasksManager(tasksManager) {}
+
+Connection::~Connection() {
+    if (fd != -1)
+        close(fd);
+}
 
 Connection::ProcessResult Connection::Process(uint32_t flags) {
     std::lock_guard lock(mtx);
+
+    if (status == DEAD)
+        return CLOSED;
+
+    if (flags & (EPOLLERR | EPOLLHUP))
+        return doClose();
+
     switch (status) {
+        case CONNECTING:
+            if (!(flags & (EPOLLOUT | EPOLLIN)))
+                return ACTIVE;
+            return processConnecting();
         case NEW:
+            // Readable with no request in flight: the server closed the
+            // connection, or is talking out of turn. Either way it is unusable.
+            // This has to be tested before EPOLLOUT, because a closed socket is
+            // reported as both readable and writable - preferring EPOLLOUT here
+            // silently swallows the close of every connection that happens to
+            // have no task to send.
+            if (flags & (EPOLLIN | EPOLLRDHUP))
+                return doClose();
             if (flags & EPOLLOUT)
                 return processNew();
+            return ACTIVE;
         case READ_HEADER:
             return processReadHeader();
         case READ_BODY:
@@ -39,21 +65,40 @@ Connection::ProcessResult Connection::Process(uint32_t flags) {
     }
 }
 
+Connection::ProcessResult Connection::processConnecting() {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == -1 || err != 0)
+        return doClose();
+
+    wasEstablished = true;
+    status = NEW;
+
+    return ESTABLISHED;
+}
+
+Connection::ProcessResult Connection::doClose() {
+    if (fd != -1) {
+        close(fd);
+        fd = -1;
+    }
+    status = DEAD;
+
+    return CLOSED;
+}
+
 Connection::ProcessResult Connection::processNew() {
     if (curTask != nullptr && curTask->Finished().time_since_epoch().count() == 0)
         throw std::runtime_error(
                 "replace not finished task " + std::to_string(curTask->Id()) + " response:\n" + curTask->Response());
 
-    if (curTask != nullptr && curTask->connection->connectionClose) {
-        close(curTask->connection->fd);
-        return ProcessResult::CLOSED;
-    }
+    if (connectionClose)
+        return doClose();
 
     curTask = tasksManager.NextTask();
     if (curTask == nullptr) {
         return IDLE;
     }
-    curTask->connection = this;
     pos = 0;
     contentLength = 0;
     headerSize = 0;
@@ -172,8 +217,7 @@ Connection::ProcessResult Connection::processError(const std::string &error) {
     tasksManager.FinishTask(curTask);
 //    std::cerr << "Error in fd=" << fd << ", task=" << curTask->Id() << ": " << error << "\n";
     curTask->SetError(error);
-    close(fd);
-    return CLOSED;
+    return doClose();
 }
 
 ssize_t Connection::readToResponse(size_t size) {

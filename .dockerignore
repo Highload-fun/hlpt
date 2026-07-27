@@ -1,0 +1,16 @@
+# The image build does `COPY *.h *.cpp *.txt`, so an in-tree `cmake .` would
+# otherwise ship its CMakeCache.txt into the build context and break the build
+# with a stale cache directory.
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+cmake-build-*/
+hlpt
+hlpt_testserver
+
+.git/
+.gitignore
+.idea/
+*.iml
+test/
